@@ -22,12 +22,19 @@ export default function MobileMenu({ isOpen, onClose, pathname }: MobileMenuProp
   const isActive = (href: string) =>
     href === '/' ? pathname === '/' : pathname === href || pathname.startsWith(`${href}/`);
 
-  useEffect(() => {
+  const [wasOpen, setWasOpen] = useState(isOpen);
+
+  // Collapse expanded groups whenever the menu closes (adjusted during render, not in an effect)
+  if (isOpen !== wasOpen) {
+    setWasOpen(isOpen);
     if (!isOpen) {
       setOpenGroup(null);
       setOpenDivision(null);
-      return;
     }
+  }
+
+  useEffect(() => {
+    if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };

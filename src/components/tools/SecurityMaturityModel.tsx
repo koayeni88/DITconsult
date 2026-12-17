@@ -270,7 +270,7 @@ export default function SecurityMaturityModel() {
               <span className="text-4xl">{displayLevel.icon}</span>
               <div>
                 <h2 className="text-2xl font-extrabold text-white">Level {displayLevel.level}: {displayLevel.label}</h2>
-                <p className="text-white/60 text-sm italic">"{displayLevel.tagline}"</p>
+                <p className="text-white/60 text-sm italic">&ldquo;{displayLevel.tagline}&rdquo;</p>
               </div>
             </div>
             <p className="text-white/75 mb-6">{displayLevel.description}</p>
@@ -341,7 +341,7 @@ export default function SecurityMaturityModel() {
               <p className="text-white/40 text-xs uppercase tracking-widest mb-2">Illustrative maturity level</p>
               <span className="text-6xl">{LEVELS[result - 1].icon}</span>
               <h2 className="text-3xl font-extrabold text-white mt-3">Level {result}: {LEVELS[result - 1].label}</h2>
-              <p className="text-white/60 italic mt-1">"{LEVELS[result - 1].tagline}"</p>
+              <p className="text-white/60 italic mt-1">&ldquo;{LEVELS[result - 1].tagline}&rdquo;</p>
             </div>
             <p className="text-white/75 mb-6">{LEVELS[result - 1].description}</p>
             <div className="grid md:grid-cols-2 gap-6 mb-6">
