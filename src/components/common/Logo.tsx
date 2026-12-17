@@ -2,8 +2,8 @@
 
 import Link from 'next/link';
 import { useTheme } from 'next-themes';
-import { useEffect, useState } from 'react';
 import { COMPANY_NAME } from '@/lib/constants';
+import { useHasMounted } from '@/lib/use-has-mounted';
 import { cn } from '@/lib/utils';
 
 interface LogoProps {
@@ -41,9 +41,7 @@ function srcFor(isMark: boolean, onDark: boolean) {
 
 function useResolvedOnDark(onDark: boolean | 'auto' = 'auto') {
   const { resolvedTheme } = useTheme();
-  const [mounted, setMounted] = useState(false);
-
-  useEffect(() => setMounted(true), []);
+  const mounted = useHasMounted();
 
   if (onDark === true) return true;
   if (onDark === false) return false;

@@ -1,96 +1,23 @@
-import { existsSync, readFileSync } from 'fs';
-import { join } from 'path';
-import { NextRequest, NextResponse } from 'next/server';
+import { NextResponse } from 'next/server';
 import { Resend } from 'resend';
+import { getClientIp } from '@/lib/client-ip';
 import { COMPANY_EMAIL } from '@/lib/constants';
+import { contactPayloadSchema } from '@/lib/contact-schema';
+import { getMailConfig } from '@/lib/mail-config';
+import { createRateLimiter } from '@/lib/rate-limit';
+import { readJsonBody } from '@/lib/read-json-body';
 
-const DEFAULT_FROM = 'DITconsult Website <website@ditconsult.com>';
-const MAIL_KEYS = ['RESEND_API_KEY', 'CONTACT_EMAIL', 'FROM_EMAIL'] as const;
-
-function cleanEnvValue(value: string): string {
-  return value.replace(/^\uFEFF/, '').replace(/\r/g, '').trim().replace(/^['"]|['"]$/g, '').trim();
-}
-
-/** Prefer .env / .env.local on disk so a stale Next/PM2 process.env cannot win. */
-function fileEnv(): Record<string, string> {
-  const found: Record<string, string> = {};
-  for (const filename of ['.env', '.env.local']) {
-    const path = join(process.cwd(), filename);
-    if (!existsSync(path)) continue;
-    for (const line of readFileSync(path, 'utf8').split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#') || !trimmed.includes('=')) continue;
-      const index = trimmed.indexOf('=');
-      const key = trimmed.slice(0, index).trim();
-      if ((MAIL_KEYS as readonly string[]).includes(key)) {
-        found[key] = cleanEnvValue(trimmed.slice(index + 1));
-      }
-    }
-  }
-  return found;
-}
-
-function mailEnv() {
-  const files = fileEnv();
-  const apiKey = files.RESEND_API_KEY || cleanEnvValue(process.env['RESEND_API_KEY'] ?? '');
-  const to = (files.CONTACT_EMAIL || cleanEnvValue(process.env['CONTACT_EMAIL'] ?? '') || COMPANY_EMAIL).toLowerCase();
-  const rawFrom = files.FROM_EMAIL || cleanEnvValue(process.env['FROM_EMAIL'] ?? '');
-  const from = rawFrom.includes('@') ? rawFrom : DEFAULT_FROM;
-  return { apiKey, to, from };
-}
-
-const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
-/** Emails actually dispatched per IP per hour */
-const SEND_LIMIT_MAX = 5;
-/** Total requests per IP per hour, so rejected attempts can't be hammered either */
-const REQUEST_LIMIT_MAX = 30;
 const MAX_BODY_BYTES = 32_768;
 
-type Bucket = { requests: number; sends: number; resetAt: number };
-const rateLimitMap = new Map<string, Bucket>();
-
-function getBucket(ip: string): Bucket {
-  const now = Date.now();
-  const existing = rateLimitMap.get(ip);
-  if (!existing || now > existing.resetAt) {
-    const fresh: Bucket = { requests: 0, sends: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
-    rateLimitMap.set(ip, fresh);
-    return fresh;
-  }
-  return existing;
-}
-
-/**
- * Counts the request and reports whether the caller is over either limit.
- * Validation failures only consume the looser request budget, so a visitor who
- * mistypes a few times is not locked out of sending for an hour.
- */
-function checkRateLimit(ip: string): { requestsExceeded: boolean; sendsExceeded: boolean; bucket: Bucket } {
-  const bucket = getBucket(ip);
-  bucket.requests += 1;
-  return {
-    requestsExceeded: bucket.requests > REQUEST_LIMIT_MAX,
-    sendsExceeded: bucket.sends >= SEND_LIMIT_MAX,
-    bucket,
-  };
-}
-
-const LIMITS: Record<string, number> = {
-  fullName: 120,
-  businessEmail: 254,
-  company: 200,
-  phone: 30,
-  serviceNeeded: 100,
-  preferredDate: 30,
-  message: 4000,
-  website: 0,
-  trainingTopic: 160,
-  otherTrainingTopic: 2000,
-  participantCount: 40,
-  deliveryFormat: 40,
-  timeframe: 40,
-  learningGoals: 2000,
-};
+const rateLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  /** Total requests per IP per hour, so rejected attempts can't be hammered either */
+  maxRequests: 30,
+  /** Emails actually dispatched per IP per hour */
+  maxSends: 5,
+  /** Emails dispatched per hour across all visitors, in case IPs are rotated */
+  globalMaxSends: 60,
+});
 
 function escapeHtml(str: string): string {
   return str
@@ -99,11 +26,6 @@ function escapeHtml(str: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#x27;');
-}
-
-function normalizeString(value: unknown): string {
-  if (typeof value !== 'string') return '';
-  return value.trim().replace(/\s+/g, ' ');
 }
 
 function rowHtml(label: string, value: string, multiline = false): string {
@@ -115,73 +37,49 @@ function rowHtml(label: string, value: string, multiline = false): string {
 const GENERIC_SEND_ERROR =
   `We couldn't send your message right now. Please try again shortly or email ${COMPANY_EMAIL} directly.`;
 
-export async function POST(req: NextRequest) {
-  const contentLength = Number(req.headers.get('content-length') || 0);
-  if (contentLength > MAX_BODY_BYTES) {
-    return NextResponse.json({ error: 'Request too large.' }, { status: 413 });
-  }
+const TOO_LARGE = () => NextResponse.json({ error: 'Request too large.' }, { status: 413 });
 
-  const ip =
-    req.headers.get('x-forwarded-for')?.split(',')[0].trim() ??
-    req.headers.get('x-real-ip') ??
-    'unknown';
+export async function POST(req: Request) {
+  // Cheap early rejection on the declared size; readJsonBody enforces the real limit.
+  if (Number(req.headers.get('content-length') || 0) > MAX_BODY_BYTES) return TOO_LARGE();
 
-  const rate = checkRateLimit(ip);
-  if (rate.requestsExceeded || rate.sendsExceeded) {
+  const rate = rateLimiter.check(getClientIp(req.headers));
+  if (rate.limited) {
     return NextResponse.json({ error: 'Too many requests. Please try again later.' }, { status: 429 });
   }
 
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: 'Invalid request.' }, { status: 400 });
+  const read = await readJsonBody(req, MAX_BODY_BYTES);
+  if (!read.ok) {
+    return read.reason === 'too_large'
+      ? TOO_LARGE()
+      : NextResponse.json({ error: 'Invalid request.' }, { status: 400 });
   }
+  const body = read.value;
 
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return NextResponse.json({ error: 'Invalid request.' }, { status: 400 });
   }
 
-  const raw = body as Record<string, unknown>;
-
   // Honeypot — bots fill hidden fields; pretend success so they stop.
-  if (typeof raw.website === 'string' && raw.website.trim().length > 0) {
+  const honeypot = (body as Record<string, unknown>).website;
+  if (typeof honeypot === 'string' && honeypot.trim().length > 0) {
     return NextResponse.json({ success: true });
   }
 
-  const { apiKey, to: TO_EMAIL, from: FROM_EMAIL } = mailEnv();
+  const parsed = contactPayloadSchema.safeParse(body);
+  if (!parsed.success) {
+    const message = parsed.error.issues[0]?.message ?? 'Invalid request.';
+    return NextResponse.json({ error: message }, { status: 400 });
+  }
 
+  const { apiKey, to: TO_EMAIL, from: FROM_EMAIL } = getMailConfig();
   if (!apiKey) {
-    console.error('[Contact API] RESEND_API_KEY is not configured');
     return NextResponse.json({ error: GENERIC_SEND_ERROR }, { status: 503 });
   }
 
   const resend = new Resend(apiKey);
 
-  const fullName = normalizeString(raw.fullName);
-  const businessEmail = normalizeString(raw.businessEmail).toLowerCase();
-  const company = normalizeString(raw.company);
-  const phone = normalizeString(raw.phone);
-  const serviceNeeded = normalizeString(raw.serviceNeeded);
-  const preferredDate = normalizeString(raw.preferredDate);
-  const message = typeof raw.message === 'string' ? raw.message.trim() : '';
-  const consent = raw.consent === true;
-  const trainingTopic = normalizeString(raw.trainingTopic);
-  const otherTrainingTopic = typeof raw.otherTrainingTopic === 'string' ? raw.otherTrainingTopic.trim() : '';
-  const participantCount = normalizeString(raw.participantCount);
-  const deliveryFormat = normalizeString(raw.deliveryFormat);
-  const timeframe = normalizeString(raw.timeframe);
-  const learningGoals = typeof raw.learningGoals === 'string' ? raw.learningGoals.trim() : '';
-
-  if (!fullName || !businessEmail || !company || !serviceNeeded || !message) {
-    return NextResponse.json({ error: 'Missing required fields.' }, { status: 400 });
-  }
-
-  if (!consent) {
-    return NextResponse.json({ error: 'Privacy policy consent is required.' }, { status: 400 });
-  }
-
-  const fields = {
+  const {
     fullName,
     businessEmail,
     company,
@@ -189,28 +87,16 @@ export async function POST(req: NextRequest) {
     serviceNeeded,
     preferredDate,
     message,
+    inquiryType,
     trainingTopic,
     otherTrainingTopic,
     participantCount,
     deliveryFormat,
     timeframe,
     learningGoals,
-  };
+  } = parsed.data;
 
-  for (const [key, val] of Object.entries(fields)) {
-    if (val && val.length > (LIMITS[key] ?? 500)) {
-      return NextResponse.json({ error: 'One or more fields exceed the maximum length.' }, { status: 400 });
-    }
-  }
-
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!emailRegex.test(businessEmail)) {
-    return NextResponse.json({ error: 'Invalid email address.' }, { status: 400 });
-  }
-
-  const isTraining =
-    /corporate cybersecurity|corporate training|it training|educational training/i.test(serviceNeeded) ||
-    Boolean(trainingTopic || otherTrainingTopic || participantCount || deliveryFormat || timeframe || learningGoals);
+  const isTraining = inquiryType === 'training';
 
   const inquiryId = `dit-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
@@ -349,7 +235,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    rate.bucket.sends += 1;
+    rate.recordSend();
   } catch (err) {
     const messageText = err instanceof Error ? err.message : 'unknown error';
     console.error('[Contact API] Unexpected send failure:', messageText);

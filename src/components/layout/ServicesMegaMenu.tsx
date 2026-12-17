@@ -15,9 +15,13 @@ export default function ServicesMegaMenu() {
     division.menuLinks.some((link) => pathname === link.href || pathname.startsWith(`${link.href}/`))
   );
 
-  useEffect(() => {
+  const [menuPathname, setMenuPathname] = useState(pathname);
+
+  // Close on navigation (state adjusted during render, not in an effect)
+  if (pathname !== menuPathname) {
+    setMenuPathname(pathname);
     setOpen(false);
-  }, [pathname]);
+  }
 
   useEffect(() => {
     const onPointer = (event: MouseEvent) => {

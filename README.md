@@ -304,7 +304,8 @@ Standard Next.js config. Turbopack is enabled via the `--turbopack` flag in the 
 npm run dev      # Start dev server with Turbopack (defaults to port 3000)
 npm run build    # Production build
 npm run start    # Start production server
-npm run lint     # ESLint via Next.js
+npm run lint      # ESLint (flat config in eslint.config.mjs)
+npm run typecheck # Generate route types, then tsc --noEmit
 npx tsc --noEmit # TypeScript type-check without emitting files
 ```
 
